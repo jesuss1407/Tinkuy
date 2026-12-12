@@ -147,8 +147,8 @@ const FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
   },
 ];
 
-function createAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
+function createAiClient(explicitKey?: string): GoogleGenAI {
+  const apiKey = explicitKey ?? process.env.GEMINI_API_KEY;
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     throw new Error(
       'No se encontró GEMINI_API_KEY configurada en el servidor.'
@@ -209,41 +209,112 @@ export interface IncomingHistoryItem {
   text: string;
 }
 
+let hydrogenCooldownUntil = 0;
+const chatCache = new Map<string, ChatApiResponse>();
+
 async function callGeminiWithRetry(
   ai: GoogleGenAI,
   contents: Content[]
 ) {
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const models: string[] =
+    Date.now() < hydrogenCooldownUntil
+      ? ['gemini-3.5-flash-lite']
+      : ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
+
+  let sawQuotaError = false;
+
+  for (const model of models) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const config: {
+          systemInstruction: string;
+          tools: { functionDeclarations: FunctionDeclaration[] }[];
+          thinkingConfig?: { thinkingLevel: ThinkingLevel };
+        } = {
+          systemInstruction: GEMINI_SYSTEM_PROMPT,
+          tools: [{ functionDeclarations: FUNCTION_DECLARATIONS }],
+        };
+        if (model === 'gemini-4-hydrogen') {
+          config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+        }
+
+        return await ai.models.generateContent({
+          model,
+          contents,
+          config,
+        });
+      } catch (err) {
+        const raw = err instanceof Error ? err.message : String(err);
+        const isQuota =
+          raw.includes('429') || raw.includes('RESOURCE_EXHAUSTED');
+        const isTransient =
+          raw.includes('503') ||
+          raw.includes('UNAVAILABLE') ||
+          raw.includes('high demand') ||
+          raw.includes('overloaded') ||
+          raw.includes('500') ||
+          raw.includes('INTERNAL');
+
+        if (isQuota || isTransient) {
+          if (isQuota) sawQuotaError = true;
+          if (model === 'gemini-4-hydrogen') {
+            console.warn(
+              `[Tinkuy] ${isQuota ? 'Cuota alcanzada' : 'Alta demanda/503'} en gemini-4-hydrogen; cambiando a gemini-3.5-flash-lite por 60 s.`
+            );
+            hydrogenCooldownUntil = Date.now() + 60_000;
+            break;
+          }
+          if (attempt === 0) {
+            await new Promise((r) => setTimeout(r, 1500));
+            continue;
+          }
+          break;
+        }
+
+        if (
+          raw.includes('403') ||
+          raw.includes('PERMISSION_DENIED') ||
+          raw.includes('API_KEY_INVALID')
+        ) {
+          throw new Error(
+            'La clave de API de Gemini no es válida o no tiene permisos. Verifica GEMINI_API_KEY en la configuración del servidor.'
+          );
+        }
+        throw err;
+      }
+    }
+  }
+
+  // Optional secondary API key fallback (e.g. separate backup key on flash-lite)
+  const fallbackKey = process.env.GEMINI_FALLBACK_API_KEY?.trim();
+  if (fallbackKey && fallbackKey !== process.env.GEMINI_API_KEY) {
     try {
-      return await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      console.warn(
+        '[Tinkuy] Usando GEMINI_FALLBACK_API_KEY con gemini-3.5-flash-lite.'
+      );
+      const fallbackAi = createAiClient(fallbackKey);
+      return await fallbackAi.models.generateContent({
+        model: 'gemini-3.5-flash-lite',
         contents,
         config: {
           systemInstruction: GEMINI_SYSTEM_PROMPT,
           tools: [{ functionDeclarations: FUNCTION_DECLARATIONS }],
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
         },
       });
-    } catch (err) {
-      const raw = err instanceof Error ? err.message : String(err);
-      if (attempt === 0 && (raw.includes('429') || raw.includes('RESOURCE_EXHAUSTED'))) {
-        await new Promise((r) => setTimeout(r, 3500));
-        continue;
-      }
-      if (raw.includes('429') || raw.includes('RESOURCE_EXHAUSTED')) {
-        throw new Error(
-          'Se alcanzó el límite temporal de consultas por minuto de Gemini. Espera unos segundos y vuelve a intentar.'
-        );
-      }
-      if (raw.includes('403') || raw.includes('PERMISSION_DENIED') || raw.includes('API_KEY_INVALID')) {
-        throw new Error(
-          'La clave de API de Gemini no es válida o no tiene permisos. Verifica GEMINI_API_KEY en Settings > Secrets.'
-        );
-      }
-      throw err;
+    } catch {
+      // Fall through to clean message below
     }
   }
-  throw new Error('No se pudo completar la consulta a Gemini.');
+
+  if (sawQuotaError) {
+    throw new Error(
+      'Se alcanzó el límite de cuota de Gemini API. Espera unos segundos o verifica que la clave GEMINI_API_KEY tenga facturación activa en GCP.'
+    );
+  }
+
+  throw new Error(
+    'El servicio de Gemini presenta alta demanda temporal. Espera unos segundos y vuelve a intentar.'
+  );
 }
 
 export async function runChatAgent(
@@ -252,15 +323,28 @@ export async function runChatAgent(
   history: IncomingHistoryItem[] = [],
   regionContext?: string
 ): Promise<ChatApiResponse> {
+  const cleanHistory = history
+    .slice(-8)
+    .filter((h) => h.text && h.text.trim() !== '');
+
+  const cacheKey =
+    cleanHistory.length === 0
+      ? `${(regionContext ?? '').trim().toLowerCase()}::${message.trim().toLowerCase()}`
+      : null;
+
+  if (cacheKey) {
+    const cached = chatCache.get(cacheKey);
+    if (cached) {
+      return cached;
+    }
+  }
+
   const ai = createAiClient();
 
-  const contents: Content[] = history
-    .slice(-8)
-    .filter((h) => h.text && h.text.trim() !== '')
-    .map((h) => ({
-      role: h.role === 'assistant' ? 'model' : 'user',
-      parts: [{ text: h.text }],
-    }));
+  const contents: Content[] = cleanHistory.map((h) => ({
+    role: h.role === 'assistant' ? 'model' : 'user',
+    parts: [{ text: h.text }],
+  }));
 
   const contextualMessage = regionContext
     ? `${message}\n\n(Contexto de vista actual en el mapa: ${regionContext})`
@@ -309,10 +393,20 @@ export async function runChatAgent(
       throw new Error('El modelo no devolvió una respuesta de texto.');
     }
 
-    return {
+    const resultPayload: ChatApiResponse = {
       reply: finalText,
       toolsUsed,
     };
+
+    if (cacheKey) {
+      if (chatCache.size >= 50) {
+        const oldestKey = chatCache.keys().next().value;
+        if (oldestKey) chatCache.delete(oldestKey);
+      }
+      chatCache.set(cacheKey, resultPayload);
+    }
+
+    return resultPayload;
   }
 
   throw new Error('Se excedió el límite de llamadas a herramientas para esta consulta.');
@@ -360,7 +454,12 @@ export async function generarResumenGemma(
     `Datos del colegio: ${JSON.stringify(payload)}`,
   ].join('\n');
 
-  const gemmaModels = ['gemma-3-27b-it', 'gemma-3-12b-it', 'gemma-3-4b-it'];
+  const gemmaModels = [
+    'gemma-3-27b-it',
+    'gemma-3-12b-it',
+    'gemma-3-4b-it',
+    'gemini-3.5-flash-lite',
+  ];
   const ai = createAiClient();
 
   for (const model of gemmaModels) {
