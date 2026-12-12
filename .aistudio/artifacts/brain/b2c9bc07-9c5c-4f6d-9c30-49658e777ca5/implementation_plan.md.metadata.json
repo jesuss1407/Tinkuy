@@ -1,0 +1,6 @@
+{
+  "summary":  "Plan de trabajo en español para incorporar calles/avenidas en las capas del mapa, corregir la cascada territorial a Departamento → Provincia → Distrito → Centro poblado, y mostrar en la Ficha la dirección referencial obtenida desde el mapa (con explicación transparente de si se requiere más información).",
+  "updatedAt":  "2026-12-12T17:21:11.644617250Z",
+  "requestFeedback":  true,
+  "userFacing":  true
+}

@@ -1,0 +1,8 @@
+{
+  "name": "PuenteDigital Perú",
+  "description": "Planificador de conectividad escolar pública del Perú con datos oficiales del MINEDU y OSIPTEL, mapa interactivo y asistente de planificación territorial.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
